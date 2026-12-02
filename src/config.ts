@@ -117,6 +117,8 @@ export const BRIDGE_COMMANDS = {
   acpGlm: "/acp-glm",
   acpWeather: "/acp-weather",
   acpRepos: "/acp-repos",
+  acpSession: "/acp-session",
+  acpSwitch: "/acp-switch",
   promptStart: "/acp-prompt-start",
   promptDone: "/acp-prompt-done",
 } as const;
@@ -189,12 +191,11 @@ export interface WeChatAcpConfig {
      */
     city?: string;
     /**
-     * Absolute path to the GitHub trending scraper invoked by
-     * `/acp-repos`. Its stdout (JSON) is fed to the agent as context.
-     * Defaults to `~/.hermes/scripts/github_trending_top100.py`.
-     * Set to `null` to disable the command with a clear error.
+     * Record of repos already sent by `/acp-repos`, keyed by repo, so a
+     * repo is not sent again within 30 days. Defaults to
+     * `<storage.dir>/trending_repos_last30d.json`.
      */
-    reposScript?: string | null;
+    reposRecordFile?: string;
   };
   agents: Record<string, AgentPreset>;
   session: {
@@ -281,7 +282,6 @@ export function defaultConfig(opts?: { instance?: string }): WeChatAcpConfig {
       showResources: true,
       resourceInlineLimit: DEFAULT_RESOURCE_INLINE_LIMIT,
       city: "厦门",
-      reposScript: path.join(os.homedir(), ".hermes", "scripts", "github_trending_top100.py"),
     },
     agents: { ...BUILT_IN_AGENTS },
     session: {

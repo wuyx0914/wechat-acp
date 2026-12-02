@@ -213,6 +213,8 @@ export class SessionManager {
   private resetOperations = new Map<string, Promise<ResetSessionResult>>();
   private cleanupStates = new Map<string, SessionCleanupState>();
   private cleanupOperations = new Map<string, Promise<void>>();
+  /** Per user, the ACP session the next session creation loads (`/acp-switch`). */
+  private switchTargets = new Map<string, string>();
   private runtimeBridgeSettings = new WeakMap<UserSession, RuntimeBridgeSettings>();
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private opts: SessionManagerOpts;
@@ -464,13 +466,26 @@ export class SessionManager {
     return { cancelledTurn: true, droppedQueueCount };
   }
 
-  resetSession(userId: string): Promise<ResetSessionResult> {
+  /**
+   * Tear down the user's session like `/acp-new`. With `resumeSessionId`
+   * the next session loads that ACP session instead of creating a new
+   * one (`/acp-switch`), whatever the configured resume policy is.
+   */
+  resetSession(
+    userId: string,
+    opts?: { resumeSessionId?: string },
+  ): Promise<ResetSessionResult> {
     this.userGenerations.set(
       userId,
       (this.userGenerations.get(userId) ?? 0) + 1,
     );
     const existingReset = this.resetOperations.get(userId);
-    if (existingReset) return existingReset;
+    if (existingReset) {
+      // The in-flight reset carries no switch target, so run ours after it.
+      return opts?.resumeSessionId
+        ? existingReset.then(() => this.resetSession(userId, opts))
+        : existingReset;
+    }
 
     const pending = this.pendingSessions.get(userId);
     if (pending) {
@@ -481,6 +496,10 @@ export class SessionManager {
     const reset = this.withUserLifecycle(userId, async () => {
       if (this.aborted) {
         throw new Error("Session manager is stopped");
+      }
+      // Persist before touching the session: a failure here leaves the old one in place.
+      if (opts?.resumeSessionId) {
+        await this.opts.persistSessionId?.(userId, opts.resumeSessionId);
       }
 
       const activeSession = this.sessions.get(userId);
@@ -504,7 +523,9 @@ export class SessionManager {
       this.sessions.delete(userId);
       this.exitedSessions.delete(userId);
 
-      if (this.opts.removePersistedSessionId) {
+      if (opts?.resumeSessionId) {
+        this.switchTargets.set(userId, opts.resumeSessionId);
+      } else if (this.opts.removePersistedSessionId) {
         this.getOrCreateCleanupState(userId).removePersistedSessionId = true;
       }
 
@@ -964,10 +985,15 @@ export class SessionManager {
     let agentInfo: AgentProcessInfo;
     try {
       const resumePolicy = this.opts.resumePolicy ?? "off";
+      // A `/acp-switch` target is consumed here: one attempt, so a session
+      // that cannot be loaded is reported once instead of blocking every message.
+      const switchTarget = this.switchTargets.get(userId);
+      this.switchTargets.delete(userId);
       const persistedSessionId =
-        resumePolicy === "off"
+        switchTarget ??
+        (resumePolicy === "off"
           ? undefined
-          : await this.opts.getPersistedSessionId?.(userId);
+          : await this.opts.getPersistedSessionId?.(userId));
       agentInfo = await spawnAgent({
         command: this.opts.agentCommand,
         args: this.opts.agentArgs,
@@ -975,7 +1001,8 @@ export class SessionManager {
         env: this.opts.agentEnv,
         client,
         mcpServers: mcpLease ? [mcpLease.mcpServer] : [],
-        resumePolicy,
+        // "required" makes a failed load surface instead of silently opening a new session.
+        resumePolicy: switchTarget ? "required" : resumePolicy,
         persistedSessionId,
         signal,
         log: (msg) => this.opts.log(`[${userId}] ${msg}`),

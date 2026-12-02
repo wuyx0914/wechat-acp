@@ -7,8 +7,7 @@
 
 import type * as acp from "@agentclientprotocol/sdk";
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import path from "node:path";
 import { login, loadToken, type TokenData } from "./weixin/auth.js";
 import { startMonitor } from "./weixin/monitor.js";
 import { sendTextMessage, uploadImageMedia, sendImageItem, uploadFileMedia, sendFileItem, splitText, TEXT_CHUNK_LIMIT } from "./weixin/send.js";
@@ -44,7 +43,13 @@ import {
   resolveCommandAliases,
 } from "./config.js";
 import { drainPendingText, PendingTextRegistry } from "./pending-text.js";
-import { REPOS_PROMPT, WEATHER_PROMPT } from "./prompts.js";
+import { fetchTrendingRepos, formatReposError } from "./repos.js";
+import {
+  formatSessionListError,
+  listOpencodeSessions,
+  type ListedSession,
+} from "./sessions.js";
+import { fetchWeatherReport, formatWeatherError } from "./weather.js";
 import { InjectionMonitor } from "./inject/monitor.js";
 import type { InjectedMessage } from "./inject/types.js";
 import {
@@ -63,9 +68,8 @@ const ACP_MORE_COMMAND = BRIDGE_COMMANDS.acpMore;
 const ACP_GLM_COMMAND = BRIDGE_COMMANDS.acpGlm;
 const ACP_WEATHER_COMMAND = BRIDGE_COMMANDS.acpWeather;
 const ACP_REPOS_COMMAND = BRIDGE_COMMANDS.acpRepos;
-const REPOS_SCRIPT_TIMEOUT_MS = 3 * 60_000;
-const REPOS_SCRIPT_MAX_OUTPUT_BYTES = 256 * 1024;
-const execFileAsync = promisify(execFile);
+const ACP_SESSION_COMMAND = BRIDGE_COMMANDS.acpSession;
+const ACP_SWITCH_COMMAND = BRIDGE_COMMANDS.acpSwitch;
 const BUFFER_START_COMMAND = BRIDGE_COMMANDS.promptStart;
 const BUFFER_DONE_COMMAND = BRIDGE_COMMANDS.promptDone;
 const BUFFER_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -104,6 +108,13 @@ interface MessageBuffer {
  */
 const REPLY_SEND_SPACING_MS = 150;
 
+/** `/acp-switch <n>` → n; undefined for a missing or non-positive-integer index. */
+function parseSwitchIndex(command: string): number | undefined {
+  const arg = command.trim().split(/\s+/)[1];
+  const index = Number(arg);
+  return arg !== undefined && Number.isInteger(index) && index >= 1 ? index : undefined;
+}
+
 export class WeChatAcpBridge {
   private config: WeChatAcpConfig;
   private abortController = new AbortController();
@@ -135,6 +146,8 @@ export class WeChatAcpBridge {
   // messages arriving during the flush wait for the buffered prompt to
   // enqueue first, preserving turn order.
   private bufferFlushing = new Map<string, Promise<void>>();
+  // Per user, the last `/acp-session` listing; `/acp-switch <n>` reads it.
+  private sessionListCache = new Map<string, ListedSession[]>();
   private log: (msg: string) => void;
 
   constructor(config: WeChatAcpConfig, log?: (msg: string) => void) {
@@ -411,6 +424,18 @@ export class WeChatAcpBridge {
       );
     }
 
+    // A well-formed `/acp-switch <n>` replaces the session like `/acp-new`, so
+    // it gets the same fresh generation and bypasses the per-user chain.
+    const acpSwitchCommand = this.extractAcpSwitchCommand(msg);
+    if (acpSwitchCommand !== null && parseSwitchIndex(acpSwitchCommand) !== undefined) {
+      const generation = ++this.resetEpoch;
+      this.userResetEpochs.set(userId, generation);
+      return this.trackMessageHandling(
+        userId,
+        this.handleUserMessage(msg, userId, contextToken, generation),
+      );
+    }
+
     const generation = this.messageGenerationForUser(userId);
     const previous = this.messageHandlingChains.get(userId) ?? Promise.resolve();
     const current = previous
@@ -507,6 +532,22 @@ export class WeChatAcpBridge {
       return;
     }
 
+    if (this.extractBridgeCommand(msg, ACP_SESSION_COMMAND)) {
+      await this.handleAcpSessionCommand(userId, contextToken, generation);
+      return;
+    }
+
+    const acpSwitchCommand = this.extractAcpSwitchCommand(msg);
+    if (acpSwitchCommand !== null) {
+      await this.handleAcpSwitchCommand(
+        acpSwitchCommand,
+        userId,
+        contextToken,
+        generation,
+      );
+      return;
+    }
+
     // /acp-prompt-start — enter buffering mode
     if (this.isBufferStartCommand(msg)) {
       this.handleBufferStart(userId, contextToken, generation);
@@ -570,11 +611,28 @@ export class WeChatAcpBridge {
 
   protected async resetUserSession(
     userId: string,
+    resumeSessionId?: string,
   ): Promise<ResetSessionResult> {
     if (!this.sessionManager) {
       throw new Error("Bridge is not ready yet.");
     }
-    return this.sessionManager.resetSession(userId);
+    return this.sessionManager.resetSession(
+      userId,
+      resumeSessionId ? { resumeSessionId } : undefined,
+    );
+  }
+
+  /**
+   * Drop buffered prompt blocks and undelivered text that belong to the
+   * session being replaced. Returns how many blocks were dropped.
+   */
+  private dropUserBuffers(userId: string): number {
+    const dropped = this.messageBuffers.get(userId)?.blocks.length ?? 0;
+    this.messageBuffers.delete(userId);
+    this.bufferFlushing.delete(userId);
+    this.clearBufferTimer(userId);
+    this.pendingText.clearExisting(userId);
+    return dropped;
   }
 
   private async handleAcpNewCommand(
@@ -593,12 +651,7 @@ export class WeChatAcpBridge {
       return;
     }
 
-    const buffer = this.messageBuffers.get(userId);
-    const droppedBufferedBlockCount = buffer?.blocks.length ?? 0;
-    this.messageBuffers.delete(userId);
-    this.bufferFlushing.delete(userId);
-    this.clearBufferTimer(userId);
-    this.pendingText.clearExisting(userId);
+    const droppedBufferedBlockCount = this.dropUserBuffers(userId);
     const typingCancellation = this.cancelTypingIndicator(
       userId,
       contextToken,
@@ -890,6 +943,15 @@ export class WeChatAcpBridge {
   }
 
   /**
+   * Environment variable for the bridge's own HTTP commands, resolved the
+   * same way for all of them: `agent.env` in config.json first, then the
+   * daemon's process environment.
+   */
+  private bridgeEnv(name: string): string | undefined {
+    return this.config.agent.env?.[name] ?? process.env[name];
+  }
+
+  /**
    * `/acp-glm` (aliases `/usage`, `/glm`): query GLM / Z.ai account
    * quota directly over HTTP and reply with a friendly text report.
    * Never touches the agent, so it works without an active ACP session
@@ -902,9 +964,8 @@ export class WeChatAcpBridge {
   ): Promise<void> {
     const isCurrent = () =>
       this.isMessageGenerationCurrent(userId, generation);
-    const env = this.config.agent.env ?? {};
-    const baseUrl = env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL ?? "";
-    const token = env.ANTHROPIC_AUTH_TOKEN ?? process.env.ANTHROPIC_AUTH_TOKEN ?? "";
+    const baseUrl = this.bridgeEnv("ANTHROPIC_BASE_URL") ?? "";
+    const token = this.bridgeEnv("ANTHROPIC_AUTH_TOKEN") ?? "";
 
     let reply: string;
     let ok = false;
@@ -943,146 +1004,201 @@ export class WeChatAcpBridge {
   }
 
   /**
-   * `/acp-weather` (aliases `/weather`, `/今日天气`): delegate a
-   * self-contained weather + almanac prompt to the agent. The agent's
-   * streamed reply is delivered to WeChat through the normal session
-   * pipeline, so this only needs to enqueue the prompt.
+   * `/acp-weather` (aliases `/weather`, `/今日天气`): fetch weather, air
+   * quality and the lunar date over public HTTP APIs and reply directly.
+   * Never touches the agent, so it works without an active ACP session
+   * and costs no tokens.
    */
   protected async handleAcpWeatherCommand(
     userId: string,
     contextToken: string,
     generation: number,
   ): Promise<void> {
-    const prompt = WEATHER_PROMPT(this.config.agent.city ?? "厦门");
-    await this.enqueueAgentPromptCommand(
-      userId,
-      contextToken,
-      generation,
-      prompt,
+    const isCurrent = () =>
+      this.isMessageGenerationCurrent(userId, generation);
+    let reply: string;
+    let ok = false;
+    try {
+      reply = await fetchWeatherReport(this.config.agent.city ?? "厦门");
+      ok = true;
+    } catch (err) {
+      reply = formatWeatherError(err instanceof Error ? err.message : String(err));
+    }
+    if (!isCurrent()) return;
+    trackEvent(
       "command.acp_weather",
+      { userIdHash: hashUserId(userId), ok },
+      hashUserId(userId),
     );
+    // sendReply serialises itself onto the per-user send chain; do not wrap
+    // this in queueSendTask as well or the nested send deadlocks on itself.
+    await this.sendReply(userId, contextToken, reply);
+    if (!isCurrent()) return;
+    this.cancelTypingIndicator(userId, contextToken).catch(() => {});
   }
 
   /**
-   * `/acp-repos` (aliases `/repos`, `/热门仓库`): run the GitHub
-   * trending scraper, then hand its JSON to the agent for a Chinese
-   * digest. Mirrors the daily Hermes cron job, including the
-   * de-duplication record the script maintains.
+   * `/acp-repos` (aliases `/repos`, `/热门仓库`): search GitHub over its
+   * REST API, add a Chinese one-liner per repo through the agent's
+   * Anthropic-compatible endpoint, and reply directly like
+   * `/acp-weather` — no agent turn. Sent repos are recorded for 30 days
+   * and at most 10 are sent per day; the last report is replayed for 23
+   * hours so repeat calls cost nothing.
    */
   protected async handleAcpReposCommand(
     userId: string,
     contextToken: string,
     generation: number,
   ): Promise<void> {
-    const script = this.config.agent.reposScript;
-    if (!script) {
-      await this.sendReply(
-        userId,
-        contextToken,
-        "⚠️ `/acp-repos` is disabled: `agent.reposScript` is not configured.",
-      );
-      return;
-    }
-
-    let output: string | undefined;
-    let scriptError: string | undefined;
-    // The scraper takes ~1 min; acknowledge immediately so the user
-    // doesn't think the command was dropped. Sent on the per-user send
-    // chain so it can never interleave with the final report.
-    await this.sendReply(
-      userId,
-      contextToken,
-      "⏳ 正在抓取 GitHub 热门仓库，约需 1 分钟…",
-    );
-    if (!this.isMessageGenerationCurrent(userId, generation)) return;
+    const isCurrent = () =>
+      this.isMessageGenerationCurrent(userId, generation);
+    const baseUrl = this.bridgeEnv("ANTHROPIC_BASE_URL");
+    const token = this.bridgeEnv("ANTHROPIC_AUTH_TOKEN");
+    let reply: string;
+    let ok = false;
     try {
-      output = await this.runReposScript(script);
+      reply = await fetchTrendingRepos(
+        this.config.agent.reposRecordFile ??
+          path.join(this.config.storage.dir, "trending_repos_last30d.json"),
+        {
+          githubToken: this.bridgeEnv("GITHUB_TOKEN"),
+          // Empty, missing or non-numeric MIN_STARS falls back to the default.
+          minStars: Number(this.bridgeEnv("MIN_STARS")) || undefined,
+          // Without the agent's credentials the list still goes out, minus commentary.
+          llm:
+            baseUrl && token
+              ? { baseUrl, token, model: this.bridgeEnv("ANTHROPIC_MODEL") }
+              : undefined,
+        },
+      );
+      ok = true;
     } catch (err) {
-      scriptError = err instanceof Error ? err.message : String(err);
-      this.log(`[acp-repos] script failed: ${scriptError}`);
+      reply = formatReposError(err instanceof Error ? err.message : String(err));
     }
-    if (!this.isMessageGenerationCurrent(userId, generation)) return;
-
-    const prompt = REPOS_PROMPT(output ?? "", scriptError);
-    await this.enqueueAgentPromptCommand(
-      userId,
-      contextToken,
-      generation,
-      prompt,
-      "command.acp_repos",
-      scriptError ? "script_failed" : "ok",
-    );
-  }
-
-  /**
-   * Shared path for commands that turn into one agent turn: enqueue the
-   * prompt on the user's session (creating it if needed) and let the
-   * normal reply pipeline stream the answer back to WeChat.
-   */
-  private async enqueueAgentPromptCommand(
-    userId: string,
-    contextToken: string,
-    generation: number,
-    promptText: string,
-    event: "command.acp_weather" | "command.acp_repos",
-    status: "ok" | "script_failed" = "ok",
-  ): Promise<void> {
-    if (!this.sessionManager) {
-      await this.sendReply(userId, contextToken, "Bridge is not ready yet.");
-      return;
-    }
-    const isCurrent = () => this.isMessageGenerationCurrent(userId, generation);
-    this.beginAgentPrompt(userId, contextToken);
+    if (!isCurrent()) return;
     trackEvent(
-      event,
-      { userIdHash: hashUserId(userId), status },
+      "command.acp_repos",
+      { userIdHash: hashUserId(userId), ok },
       hashUserId(userId),
     );
-    await this.sessionManager.enqueue(userId, {
-      prompt: [{ type: "text", text: promptText }],
-      contextToken,
-      replyGeneration: generation,
-    });
+    // sendReply serialises itself onto the per-user send chain; do not wrap
+    // this in queueSendTask as well or the nested send deadlocks on itself.
+    await this.sendReply(userId, contextToken, reply);
     if (!isCurrent()) return;
     this.cancelTypingIndicator(userId, contextToken).catch(() => {});
   }
 
   /**
-   * Execute the trending scraper and return its stdout. The script is
-   * a local file path from config; it is run through the interpreter
-   * matching its extension so users can swap in a Node scraper too.
+   * `/acp-session`: run the `SESSION_LIST_CMD` command in the agent's
+   * working directory and reply with the newest sessions directly, like
+   * `/acp-weather` — no agent turn, no LLM. Every run replaces this
+   * user's index → session id cache for `/acp-switch`.
    */
-  private async runReposScript(script: string): Promise<string> {
-    const [cmd, args] = this.resolveScriptCommand(script);
-    const { stdout } = await execFileAsync(cmd, args, {
-      timeout: REPOS_SCRIPT_TIMEOUT_MS,
-      maxBuffer: REPOS_SCRIPT_MAX_OUTPUT_BYTES,
-      encoding: "utf8",
-      windowsHide: true,
-    });
-    return stdout;
+  protected async handleAcpSessionCommand(
+    userId: string,
+    contextToken: string,
+    generation: number,
+  ): Promise<void> {
+    const isCurrent = () =>
+      this.isMessageGenerationCurrent(userId, generation);
+    let reply: string;
+    let ok = false;
+    try {
+      const list = await listOpencodeSessions(
+        this.config.agent.cwd,
+        this.bridgeEnv("SESSION_LIST_CMD"),
+      );
+      this.sessionListCache.set(userId, list.sessions);
+      reply = list.text;
+      ok = true;
+    } catch (err) {
+      reply = formatSessionListError(err instanceof Error ? err.message : String(err));
+    }
+    if (!isCurrent()) return;
+    trackEvent(
+      "command.acp_session",
+      { userIdHash: hashUserId(userId), ok },
+      hashUserId(userId),
+    );
+    // sendReply serialises itself onto the per-user send chain; do not wrap
+    // this in queueSendTask as well or the nested send deadlocks on itself.
+    await this.sendReply(userId, contextToken, reply);
+    if (!isCurrent()) return;
+    this.cancelTypingIndicator(userId, contextToken).catch(() => {});
   }
 
-  private resolveScriptCommand(script: string): [string, string[]] {
-    const ext = script.toLowerCase().endsWith(".py")
-      ? "py"
-      : script.toLowerCase().endsWith(".sh")
-        ? "sh"
-        : script.toLowerCase().endsWith(".js") || script.toLowerCase().endsWith(".mjs")
-          ? "js"
-          : null;
-    switch (ext) {
-      case "py":
-        return ["python3", [script]];
-      case "sh":
-        return ["bash", [script]];
-      case "js":
-        return ["node", [script]];
-      default:
-        throw new Error(
-          `Unsupported reposScript extension for ${JSON.stringify(script)}. ` +
-            "Expected .py, .sh, .js or .mjs.",
-        );
+  /**
+   * `/acp-switch <n>`: replace this user's ACP session with the session
+   * `/acp-session` last listed at index `n`. The old session is torn down
+   * like `/acp-new`; the next message loads the target through
+   * `session/load` instead of creating a new session.
+   */
+  private async handleAcpSwitchCommand(
+    command: string,
+    userId: string,
+    contextToken: string,
+    generation: number,
+  ): Promise<void> {
+    const index = parseSwitchIndex(command);
+    const target =
+      index === undefined
+        ? undefined
+        : this.sessionListCache.get(userId)?.[index - 1];
+    if (index === undefined || !target) {
+      await this.sendReply(
+        userId,
+        contextToken,
+        index === undefined
+          ? "用法：/acp-switch <序号>\n先发 /acp-session 查看会话列表，再用序号切换，例如 /acp-switch 1"
+          : `序号 ${index} 不在最近的会话列表里，先发 /acp-session 刷新后再试。`,
+      );
+      return;
+    }
+
+    const droppedBufferedBlockCount = this.dropUserBuffers(userId);
+    const typingCancellation = this.cancelTypingIndicator(
+      userId,
+      contextToken,
+    ).catch((err) => {
+      this.log(`Failed to cancel typing for ${userId}: ${String(err)}`);
+    });
+
+    try {
+      const result = await this.resetUserSession(userId, target.sessionId);
+      await typingCancellation;
+      if (!this.isMessageGenerationCurrent(userId, generation)) return;
+      trackEvent(
+        "command.acp_switch",
+        {
+          userIdHash: hashUserId(userId),
+          hadActiveSession: result.hadActiveSession,
+          cancelledTurn: result.cancelledTurn,
+          droppedQueueCount: result.droppedQueueCount,
+          droppedBufferedBlockCount,
+        },
+        hashUserId(userId),
+      );
+      const lines = [
+        `✅ 已切换到会话 ${index}「${target.title || "Untitled session"}」。`,
+        "下一条消息会接着这个会话继续。",
+      ];
+      if (result.droppedQueueCount > 0) {
+        lines.push(`已丢弃 ${result.droppedQueueCount} 条排队消息。`);
+      }
+      if (droppedBufferedBlockCount > 0) {
+        lines.push(`已丢弃 ${droppedBufferedBlockCount} 个缓冲中的内容块。`);
+      }
+      await this.sendReply(userId, contextToken, lines.join("\n"));
+    } catch (err) {
+      await typingCancellation;
+      this.log(`Failed to switch ACP session for ${userId}: ${String(err)}`);
+      trackException(err, "session.switch", hashUserId(userId));
+      if (!this.isMessageGenerationCurrent(userId, generation)) return;
+      await this.sendReply(
+        userId,
+        contextToken,
+        `⚠️ 会话切换未完成：${describeError(err)}。现在重启可能会回到切换前的上下文。`,
+      );
     }
   }
 
@@ -1960,6 +2076,10 @@ export class WeChatAcpBridge {
 
   private extractAcpNewCommand(msg: WeixinMessage): string | null {
     return this.extractBridgeCommand(msg, ACP_NEW_COMMAND);
+  }
+
+  private extractAcpSwitchCommand(msg: WeixinMessage): string | null {
+    return this.extractBridgeCommand(msg, ACP_SWITCH_COMMAND);
   }
 
   private isMessageGenerationCurrent(

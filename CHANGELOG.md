@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- Add `/acp-switch <n>` to switch one WeChat user's ACP conversation to the
+  session that `/acp-session` listed at index `n`. It tears the current
+  session down like `/acp-new` and makes the next message load the target
+  through `session/load` (reported as an error if the agent cannot load
+  it, never a silent new session), whatever `session.resume` is set to;
+  with resume enabled the target is persisted first so a restart continues
+  it. Every `/acp-session` run replaces the per-user index → session id
+  cache the command reads, so `/acp-switch` needs a fresh `/acp-session`
+  after a restart.
+- `agent.env.SESSION_LIST_CMD` now names the command `/acp-session` runs
+  (default `opencode session list --format json -n 10`); it must print a
+  JSON array of `{ id, title, updated }`.
+
+- Add `/acp-session`, a direct command that runs `opencode session list
+  --format json -n 10` in `agent.cwd` (OpenCode lists sessions per
+  project) and replies with the 10 newest sessions — title and
+  last-update time in Beijing time — without an agent turn or any LLM
+  call. It needs `opencode` on the daemon's `PATH`.
+
+- Make `/acp-repos` (`/repos`, `/热门仓库`) a direct HTTP command instead of
+  running a scraper and spending an agent turn. The bridge searches the
+  GitHub REST API for repos created in the last 14 days with at least 500
+  stars, sorted by stars, adds one Chinese one-liner per repo through the
+  agent's `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` endpoint (model
+  `ANTHROPIC_MODEL`, default `glm-5.3-flash`), and replies with a Top10
+  list itself. Sent repos are recorded in
+  `agent.reposRecordFile` (default `<storage.dir>/trending_repos_last30d.json`)
+  for 30 days and never repeated, and at most 10 are sent per day. Each run
+  prunes the record first and replays the last report from
+  `trending_repos_last30d.cache.json` while it is under 23 hours old. An
+  optional `GITHUB_TOKEN` lifts the search quota to 30 requests per minute,
+  and `MIN_STARS` (default 500) sets the star floor.
+  `agent.reposScript` and `REPOS_PROMPT` are removed.
+
+- Make `/acp-weather` (`/weather`, `/今日天气`) a direct HTTP command instead
+  of an agent turn. The bridge resolves `agent.city` through `wttr.in`, adds
+  air quality from Open-Meteo and the lunar date from Node's built-in ICU
+  calendar, and replies with a compact weather + tips report. It no longer
+  needs an active ACP session and spends no tokens. `WEATHER_PROMPT` is
+  removed.
+
 - Add the `opencode2` built-in agent preset for OpenCode 2, the ground-up
   TypeScript rewrite published on npm as `@opencode/cli` (v2.0.0+). It resolves
   to `npx @opencode/cli acp`, which exposes the same ACP wire contract as v1

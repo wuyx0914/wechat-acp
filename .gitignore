@@ -27,3 +27,11 @@ Thumbs.db
 *.ntvs*
 *.njsproj
 *.sln
+
+state.json
+
+test/
+tests/
+
+trending_repos_last30d.json
+trending_repos_last30d.cache.json

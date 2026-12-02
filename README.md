@@ -351,7 +351,7 @@ Notes:
 
 ## On-demand weather and trending commands
 
-Two bridge commands replay the daily Hermes reports on request. Unlike `/acp-glm`, these **do** start an agent turn: the bridge builds a self-contained prompt, enqueues it on the user's session, and the agent's answer streams back to WeChat through the normal reply pipeline.
+Three bridge commands answer on request without waking the agent.
 
 ```text
 /acp-weather
@@ -359,7 +359,7 @@ Two bridge commands replay the daily Hermes reports on request. Unlike `/acp-glm
 /今日天气
 ```
 
-Sends a weather + almanac prompt for the configured city. The agent fetches `wttr.in` and almanac sources with its own web tools and replies in three compact sections: 「天气」「建议」「今日黄历」.
+Sends a weather report for the configured city without waking the agent, like `/acp-glm`. The bridge resolves `agent.city` through `wttr.in`, adds air quality from Open-Meteo and the lunar date (computed locally from Node's ICU calendar), and replies in a couple of seconds with: current conditions, today's temperature range / rain probability / UV / sunrise and sunset, an estimated AQI, and up to four tips. It needs no active ACP session and spends no tokens.
 
 ```text
 /acp-repos
@@ -367,14 +367,27 @@ Sends a weather + almanac prompt for the configured city. The agent fetches `wtt
 /热门仓库
 ```
 
-Runs the GitHub trending scraper first, then hands its JSON to the agent for a Chinese Top10 digest. The bridge immediately acknowledges with `⏳ 正在抓取 GitHub 热门仓库，约需 1 分钟…` because the scrape takes roughly a minute; the digest follows when the agent finishes.
+Runs without waking the agent, like `/acp-weather`. The bridge searches the GitHub REST API for repositories created in the last 14 days with at least 500 stars, sorted by stars (a star-floored form of the query `github_trending_top100.py` uses — the bare query spans millions of repos and GitHub answers it with a 502), asks the agent's Anthropic-compatible endpoint for one Chinese one-liner per repo, and replies with a Top10 list: repo, language, stars, age and that one-liner (the raw description when the model skipped a repo or no endpoint is configured). Each run first prunes the record of already-sent repos (entries expire after 30 days), replays the last report if it is under 23 hours old, and otherwise searches, sends at most enough new repos to fill the day's quota of 10, records them and caches the report.
+
+```text
+/acp-session
+```
+
+Runs without waking the agent, like `/acp-weather`, and calls no LLM. The bridge runs the command in `agent.env.SESSION_LIST_CMD` (default `opencode session list --format json -n 10`, read from `agent.env` first and then the daemon's process environment; it must print a JSON array of `{ id, title, updated }`) in `agent.cwd` (OpenCode lists sessions per project) and replies with the 10 newest sessions, one line each — title and last-update time in Beijing time — followed by the project directory. It needs `opencode` on the daemon's `PATH` (a version that supports `--format json`); otherwise it replies 「⚠️ 会话列表获取失败」 with the error. Extra aliases can be added via `commandAliases`.
+
+```text
+/acp-switch <n>
+```
+
+Switches this WeChat user's ACP conversation to the session `/acp-session` listed at line `n`, e.g. `/acp-switch 1` for the newest one. Every `/acp-session` run refreshes the per-user number → session id mapping it reads, so run `/acp-session` first (and again after a bridge restart). The current session is torn down exactly like `/acp-new` — an in-flight turn is cancelled, queued messages and buffered prompt blocks are dropped — and the next message loads the target through ACP `session/load` instead of creating a new session, whatever `session.resume` is set to. With resume enabled the target is also persisted, so a restart continues it. If the agent cannot load that session (deleted, or no `session/load` support), the next message replies `⚠️ Agent session error: …` and the one after it starts a fresh session; the switch is never silently replaced by a new session. Extra aliases can be added via `commandAliases`.
 
 Notes:
 
-- `agent.city` sets the city for `/acp-weather` (default `厦门`).
-- `agent.reposScript` points at the scraper (default `~/.hermes/scripts/github_trending_top100.py`). The interpreter is picked from the extension: `.py` → `python3`, `.sh` → `bash`, `.js`/`.mjs` → `node`. Set it to `null` to disable the command; the bridge then replies with a short notice instead of running anything.
-- The scraper keeps its own de-duplication record, so a manual `/repos` after the morning cron usually reports 「今日无新上榜仓库」. This is expected: manual and scheduled runs share the same record.
-- If the scraper fails, the agent is still asked to reply, but with an explicit 「⚠️ 今日抓取失败」 instruction so it never fabricates repositories.
+- `agent.city` sets the city for `/acp-weather` (default `厦门`). `wttr.in` resolves the name, so Chinese works; a city it cannot resolve gets a short error reply instead of a report.
+- `agent.reposRecordFile` sets the record file (default `<storage.dir>/trending_repos_last30d.json`). A repo stays in it for 30 days and is never sent twice in that window. The report cache lives next to it as `trending_repos_last30d.cache.json` (`expires_at` + the text) and expires after 23 hours, so a call at the same time tomorrow gets a fresh list while repeat calls today return the same text without touching GitHub or the LLM.
+- Environment for both the search and the commentary is read from `agent.env` in config.json first and then from the daemon's process environment (so `~/.zshrc` exports work): `GITHUB_TOKEN` (optional PAT, lifts the search quota from 10 to 30 requests per minute), `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` (the same credentials the agent uses; without both, the list goes out without commentary), `ANTHROPIC_MODEL` (optional, defaults to `glm-5.3-flash`) and `MIN_STARS` (optional star floor, defaults to `500`).
+- Once the day's 10 are sent and the cache is gone, further `/repos` calls reply that the daily limit is reached; the quota resets at midnight Beijing time.
+- If the search fails, the bridge replies 「⚠️ 今日抓取失败」 with the error instead of an empty list. A failed commentary only adds a ⚠️ line at the end of the report.
 - All six aliases are built in and reserved. Extra aliases can be added via `commandAliases` (see [Customizing bridge command names](#customizing-bridge-command-names-aliases)).
 
 ## GLM usage command

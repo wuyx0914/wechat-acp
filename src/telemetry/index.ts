@@ -37,6 +37,8 @@ export type EventName =
   | "command.acp_glm"
   | "command.acp_weather"
   | "command.acp_repos"
+  | "command.acp_session"
+  | "command.acp_switch"
   | "command.buffer_start"
   | "command.buffer_done"
   | "session.created"

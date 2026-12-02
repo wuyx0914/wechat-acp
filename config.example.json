@@ -12,7 +12,8 @@
     "city": "厦门",
     "env": {
       "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic",
-      "ANTHROPIC_AUTH_TOKEN": "<YOUR_API_KEY>"
+      "ANTHROPIC_AUTH_TOKEN": "<YOUR_API_KEY>",
+      "SESSION_LIST_CMD": "opencode session list --format json -n 10"
     }
   },
   "agents": {
