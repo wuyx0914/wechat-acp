@@ -558,10 +558,13 @@ regular files whose resolved path stays inside the agent working directory.
 Files are limited to 25 MiB, kept briefly in memory, and consumed once.
 
 This also handles standard ACP `resource_link` output and Copilot CLI's
-`rawOutput.contents[type=resource_link]` compatibility shape. Agents that do
-not support HTTP MCP injection or do not forward resource links cannot use the
-active `attach_file` flow. Resource visibility settings do not disable the tool
-or its outbound file delivery.
+`rawOutput.contents[type=resource_link]` compatibility shape. OpenCode Code
+Mode wraps MCP calls in `execute`, so an `attach_file` result only surfaces as
+the artifact URI in the tool's text output; the bridge scans completed tool
+text for `wechat-acp://artifact/<id>` URIs and delivers them the same way.
+Agents that do not support HTTP MCP injection and expose neither shape cannot
+use the active `attach_file` flow. Resource visibility settings do not disable
+the tool or its outbound file delivery.
 
 ## Storage
 

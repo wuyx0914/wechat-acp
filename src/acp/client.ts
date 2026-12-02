@@ -11,6 +11,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import {
   type AgentFile,
   type AgentResourceLink,
+  ARTIFACT_RESOURCE_URI_PREFIX,
   MAX_AGENT_FILE_BYTES,
   isArtifactResourceUri,
 } from "../artifacts/types.js";
@@ -41,6 +42,15 @@ const SUPPORTED_IMAGE_MIME_TYPES = new Set([
 
 /** Sanity cap on decoded image size (10 MiB). */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * An artifact URI mentioned as plain text inside a tool's output. Artifact ids
+ * are UUIDs (see ArtifactStore.publish).
+ */
+const TOOL_TEXT_ARTIFACT_URI_PATTERN = new RegExp(
+  `${ARTIFACT_RESOURCE_URI_PREFIX}[0-9a-f-]{36}`,
+  "g",
+);
 
 /**
  * Budget for a rendered text-resource block: one WeChat segment, the same
@@ -588,6 +598,22 @@ export class WeChatAcpClient implements acp.Client {
           rawOutputResourceLinks = viaRawOutput.links;
           rawOutputResourceLinkImages = viaRawOutput.images;
         }
+        // OpenCode Code Mode compatibility: an MCP tool called inside
+        // `execute` surfaces its resource_link only as text in the tool
+        // output, never as a content block or in rawOutput.contents. Scan the
+        // text once both structured paths found nothing, so an agent that
+        // populates both never delivers the same artifact twice.
+        let toolTextResourceLinks = 0;
+        let toolTextResourceLinkImages = 0;
+        if (
+          update.status === "completed" &&
+          resourceLinkContentBlocks === 0 &&
+          rawOutputResourceLinks === 0
+        ) {
+          const viaText = await this.maybeSendToolTextResourceLinks(update, turn);
+          toolTextResourceLinks = viaText.links;
+          toolTextResourceLinkImages = viaText.images;
+        }
         // Copilot CLI compatibility: the CLI emits tool-result images only in
         // rawOutput.binaryResultsForLlm and never as ACP image content blocks
         // (formulahendry/wechat-acp issue 55). Fall back to rawOutput only
@@ -601,7 +627,8 @@ export class WeChatAcpClient implements acp.Client {
           resourceImages === 0 &&
           rawOutputResourceImages === 0 &&
           resourceLinkImages === 0 &&
-          rawOutputResourceLinkImages === 0
+          rawOutputResourceLinkImages === 0 &&
+          toolTextResourceLinkImages === 0
         ) {
           rawOutputImages = await this.maybeSendRawOutputImages(update.rawOutput, turn);
         }
@@ -620,8 +647,12 @@ export class WeChatAcpClient implements acp.Client {
             rawOutputResourceLinks > 0
               ? ` [resource link entries: ${rawOutputResourceLinks} rawOutput fallback]`
               : "";
+          const toolTextLinkNote =
+            toolTextResourceLinks > 0
+              ? ` [resource link entries: ${toolTextResourceLinks} tool text]`
+              : "";
           opts.log(
-            `[tool] ${update.toolCallId} → ${update.status}${imageNote}${resourceNote}${linkNote}`,
+            `[tool] ${update.toolCallId} → ${update.status}${imageNote}${resourceNote}${linkNote}${toolTextLinkNote}`,
           );
         }
         await this.maybeSendTyping(turn);
@@ -864,6 +895,45 @@ export class WeChatAcpClient implements acp.Client {
       }
     }
     return { links, images };
+  }
+
+  /**
+   * OpenCode Code Mode compatibility: an MCP tool invoked inside `execute`
+   * only surfaces its resource_link as plain text in the tool output, never
+   * as a content block or in rawOutput.contents. Deliver artifact URIs found
+   * in a completed tool call's text through the normal resource-link path.
+   */
+  private async maybeSendToolTextResourceLinks(
+    update: acp.ToolCallUpdate,
+    turn: TurnState,
+  ): Promise<{ links: number; images: number }> {
+    const texts: string[] = [];
+    for (const c of update.content ?? []) {
+      if (c.type === "content" && c.content.type === "text") {
+        texts.push(c.content.text);
+      }
+    }
+    const raw = update.rawOutput;
+    if (typeof raw === "string") {
+      texts.push(raw);
+    } else if (raw) {
+      texts.push(JSON.stringify(raw));
+    }
+
+    const uris = new Set<string>();
+    for (const text of texts) {
+      for (const match of text.matchAll(TOOL_TEXT_ARTIFACT_URI_PATTERN)) {
+        uris.add(match[0]);
+      }
+    }
+
+    let images = 0;
+    for (const uri of uris) {
+      if (await this.maybeSendResourceLink({ uri }, turn, "tool")) {
+        images++;
+      }
+    }
+    return { links: uris.size, images };
   }
 
   private async maybeSendResourceLink(
